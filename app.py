@@ -6,6 +6,7 @@ import threading
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
@@ -234,6 +235,15 @@ def count_status(status: str) -> int:
         return sum(1 for job in JOBS.values() if job.status == status)
 
 
+def group_jobs(jobs):
+    return {
+        "converting": [job for job in jobs if job.status == "converting"],
+        "queued": [job for job in jobs if job.status == "queued"],
+        "done": [job for job in jobs if job.status == "done"],
+        "error": [job for job in jobs if job.status == "error"],
+    }
+
+
 def infer_original_name(path: Path) -> str:
     stem = path.stem.rsplit("-", 1)[0]
     return f"{stem}.gif"
@@ -414,6 +424,24 @@ div[data-testid="stAlert"] {
   margin-bottom: 20px;
 }
 
+.section-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.section-heading h3 {
+  margin: 0;
+}
+
+.section-heading p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
 .badge {
   display: inline-flex;
   align-items: center;
@@ -443,27 +471,100 @@ div[data-testid="stAlert"] {
   color: var(--muted);
   font-size: 13px;
 }
+
+.workflow {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.workflow-card {
+  background: #fff;
+  border-radius: 18px;
+  padding: 16px;
+  border: 1px solid var(--border);
+}
+
+.workflow-card strong {
+  display: block;
+  font-size: 14px;
+  margin-bottom: 4px;
+}
+
+.workflow-card p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.eyebrow {
+  text-transform: uppercase;
+  letter-spacing: 0.24em;
+  font-size: 12px;
+  color: #5f6670;
+  margin: 0 0 8px;
+}
+
+.subtle-list {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--muted);
+}
+
+.subtle-list li {
+  margin-bottom: 6px;
+}
+
+@media (max-width: 900px) {
+  .workflow {
+    grid-template-columns: 1fr;
+  }
+}
 </style>
 """,
         unsafe_allow_html=True,
     )
 
 
-def render_header(active_count: int, queued_count: int) -> None:
+def render_header(counts: dict[str, int]) -> None:
     st.markdown(
         f"""
 <div class="hero">
-  <p style="text-transform: uppercase; letter-spacing: 0.24em; font-size: 12px; color: #5f6670; margin: 0 0 8px;">Bulk GIF Converter</p>
+  <p class="eyebrow">Bulk GIF Converter</p>
   <h1>Drop GIFs. Get social-ready MP4s.</h1>
-  <p>Designed for Instagram and LinkedIn formats. Upload in bulk, track progress, and download each video as soon as it finishes.</p>
+  <p>Upload once, let the converter run, and review finished MP4s inline before you download. Built for a fast social-post workflow instead of a raw ffmpeg screen.</p>
   <div class="kpi">
     <div class="kpi-card">
-      <span>{active_count}</span>
+      <span>{counts["converting"]}</span>
       <p>Active conversions</p>
     </div>
     <div class="kpi-card">
-      <span>{queued_count}</span>
+      <span>{counts["queued"]}</span>
       <p>Queued</p>
+    </div>
+    <div class="kpi-card">
+      <span>{counts["done"]}</span>
+      <p>Ready to review</p>
+    </div>
+    <div class="kpi-card">
+      <span>{counts["error"]}</span>
+      <p>Needs attention</p>
+    </div>
+  </div>
+  <div class="workflow">
+    <div class="workflow-card">
+      <strong>1. Upload your GIFs</strong>
+      <p>Add one file or a batch. Each file queues automatically as soon as Streamlit receives it.</p>
+    </div>
+    <div class="workflow-card">
+      <strong>2. Track conversion</strong>
+      <p>Watch live progress for active jobs without hunting through completed history.</p>
+    </div>
+    <div class="workflow-card">
+      <strong>3. Review and download</strong>
+      <p>Finished MP4s stay visible on the page with preview players and download buttons.</p>
     </div>
   </div>
 </div>
@@ -472,9 +573,24 @@ def render_header(active_count: int, queued_count: int) -> None:
     )
 
 
-def render_jobs(jobs) -> None:
+def render_section_heading(title: str, description: str, count: int) -> None:
+    st.markdown(
+        f"""
+<div class="section-heading">
+  <div>
+    <h3>{title}</h3>
+    <p>{description}</p>
+  </div>
+  <span class="badge done">{count} item{'s' if count != 1 else ''}</span>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+
+def render_jobs(jobs, empty_message: str) -> None:
     if not jobs:
-        st.info("No uploads yet. Drop your GIFs above to start converting.")
+        st.info(empty_message)
         return
 
     for job in jobs:
@@ -483,7 +599,7 @@ def render_jobs(jobs) -> None:
         with col1:
             st.markdown(f"**{job.original_name}**")
             st.markdown(
-                f"<span class='badge {job.status}'>{job.status}</span> <span class='job-meta'>Preset: {job.preset}</span>",
+                f"<span class='badge {job.status}'>{job.status}</span> <span class='job-meta'>Preset: {job.preset} · Added {datetime.fromtimestamp(job.created_at).strftime('%b %d, %I:%M %p')}</span>",
                 unsafe_allow_html=True,
             )
             if job.status == "converting":
@@ -508,6 +624,8 @@ def render_jobs(jobs) -> None:
                 st.write("Converting...")
             elif job.status == "queued":
                 st.write("Queued")
+            elif job.status == "error":
+                st.write("Check issue")
         st.markdown("</div>", unsafe_allow_html=True)
 
 
@@ -520,31 +638,55 @@ def main() -> None:
     hydrate_jobs_from_disk()
     inject_styles()
 
-    active_count = count_status("converting")
-    queued_count = count_status("queued")
-    render_header(active_count, queued_count)
+    jobs = get_jobs()
+    counts = {
+        "converting": sum(1 for job in jobs if job.status == "converting"),
+        "queued": sum(1 for job in jobs if job.status == "queued"),
+        "done": sum(1 for job in jobs if job.status == "done"),
+        "error": sum(1 for job in jobs if job.status == "error"),
+    }
+    render_header(counts)
 
     st.markdown("<div class='section-card'>", unsafe_allow_html=True)
-    st.subheader("Upload GIFs")
+    left, right = st.columns([1.35, 1], gap="large")
+    with left:
+        st.subheader("Upload GIFs")
+        preset_label = st.selectbox(
+            "Social preset",
+            options=list(PRESETS.keys()),
+            format_func=lambda key: PRESETS[key]["label"],
+        )
+        st.caption("Square fits Instagram feeds. Landscape is tuned for LinkedIn. Original keeps the source aspect ratio and caps width at 1080.")
 
-    preset_label = st.selectbox(
-        "Social preset",
-        options=list(PRESETS.keys()),
-        format_func=lambda key: PRESETS[key]["label"],
-    )
+        uploads = st.file_uploader(
+            "Drop GIFs here",
+            type=["gif"],
+            accept_multiple_files=True,
+            help="You can upload multiple GIFs at once.",
+        )
 
-    st.caption("Square works best for Instagram feeds. Landscape is tuned for LinkedIn posts.")
-
-    uploads = st.file_uploader(
-        "Drop GIFs here",
-        type=["gif"],
-        accept_multiple_files=True,
-        help="You can upload multiple GIFs at once.",
-    )
-
-    st.markdown(
-        "Queued files will start converting immediately. Each download button appears as soon as its MP4 finishes.",
-    )
+        st.markdown(
+            "Files begin converting immediately after upload. Keep this tab open if you want live progress updates.",
+        )
+    with right:
+        st.markdown("#### Output at a glance")
+        st.markdown(
+            """
+<ul class="subtle-list">
+  <li>H.264 MP4 output with fast-start enabled</li>
+  <li>30 fps export for social posting workflows</li>
+  <li>Inline preview appears as soon as conversion finishes</li>
+  <li>Uploads and outputs stay local in the <code>data/</code> folder</li>
+</ul>
+""",
+            unsafe_allow_html=True,
+        )
+        if counts["done"]:
+            st.success(f"{counts['done']} finished file(s) are ready below.")
+        elif counts["converting"] or counts["queued"]:
+            st.info("Your active jobs will move into the Ready to review section automatically.")
+        else:
+            st.info("Start with one GIF to test the format, then upload in bulk once the output looks right.")
 
     if uploads:
         newly_queued = []
@@ -561,28 +703,69 @@ def main() -> None:
 
     st.markdown("</div>", unsafe_allow_html=True)
 
+    jobs = get_jobs()
+    groups = group_jobs(jobs)
+
     st.markdown("<div class='section-card'>", unsafe_allow_html=True)
-    st.subheader("Conversions")
-    st.caption("Auto refresh is on by default. You can toggle it off if needed.")
+    st.markdown(
+        """
+<div class="section-heading">
+  <div>
+    <h3>Live queue</h3>
+    <p>Active and waiting conversions stay here so finished files do not bury the work in progress.</p>
+  </div>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
     controls = st.columns([1, 3])
     with controls[0]:
-        auto_refresh = st.checkbox("Auto refresh", value=True)
+        auto_refresh = st.checkbox("Live refresh", value=True)
+    with controls[1]:
+        st.caption(f"Last refreshed {datetime.now().strftime('%I:%M:%S %p')}")
 
-    render_jobs(get_jobs())
+    render_jobs(
+        groups["converting"] + groups["queued"],
+        "No active conversions right now. New uploads will appear here first.",
+    )
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    st.markdown("<div class='section-card'>", unsafe_allow_html=True)
+    render_section_heading(
+        "Ready to review",
+        "Finished MP4s stay visible here with inline preview and download controls.",
+        len(groups["done"]),
+    )
+    render_jobs(
+        groups["done"],
+        "No completed MP4s yet. Converted files will appear here automatically.",
+    )
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    st.markdown("<div class='section-card'>", unsafe_allow_html=True)
+    render_section_heading(
+        "Needs attention",
+        "Only failed or incomplete conversions show up here so problems are isolated from successful output.",
+        len(groups["error"]),
+    )
+    render_jobs(
+        groups["error"],
+        "No failed conversions detected.",
+    )
     st.markdown("</div>", unsafe_allow_html=True)
 
     st.caption(
         "Files stay on this machine until you delete them from the data folder. Output is H.264 at 30fps and optimized for fast start."
     )
 
-    for job in get_jobs():
+    for job in jobs:
         if job.status == "done" and job.job_id not in st.session_state.notified_jobs:
             st.success(
                 f"Conversion succeeded: {job.output_path} (file: {Path(job.original_name).stem}.mp4)"
             )
             st.session_state.notified_jobs.add(job.job_id)
 
-    if auto_refresh:
+    if auto_refresh and (counts["converting"] or counts["queued"]):
         time.sleep(2)
         st.rerun()
 
