@@ -1,0 +1,12 @@
+[project]
+name = "parametric-automation-convert-gif-to-mp4"
+version = "0.1.0"
+description = "Streamlit app to convert GIFs to social-ready MP4 files."
+requires-python = ">=3.9"
+dependencies = [
+  "streamlit>=1.30",
+  "imageio-ffmpeg>=0.4.9"
+]
+
+[tool.uv]
+package = false

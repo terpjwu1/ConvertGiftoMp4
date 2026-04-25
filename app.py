@@ -1,0 +1,591 @@
+import os
+import re
+import time
+import uuid
+import threading
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+
+import streamlit as st
+import imageio_ffmpeg
+
+ROOT = Path(__file__).resolve().parent
+DATA_DIR = ROOT / "data"
+UPLOAD_DIR = DATA_DIR / "uploads"
+OUTPUT_DIR = DATA_DIR / "outputs"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+CONCURRENCY = int(os.environ.get("CONCURRENCY", "2"))
+EXECUTOR = ThreadPoolExecutor(max_workers=CONCURRENCY)
+LOCK = threading.Lock()
+JOBS = {}
+
+
+ENCODER = os.environ.get("ENCODER", "auto")  # auto|videotoolbox|x264
+VT_BITRATE = os.environ.get("VT_BITRATE", "6000k")
+PRESETS = {
+    "square": {
+        "label": "Square 1080x1080 (Instagram)",
+        "filter": "scale=1080:1080:force_original_aspect_ratio=decrease,pad=1080:1080:(ow-iw)/2:(oh-ih)/2:color=black",
+    },
+    "landscape": {
+        "label": "Landscape 1920x1080 (LinkedIn)",
+        "filter": "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black",
+    },
+    "original": {
+        "label": "Original aspect (max width 1080)",
+        "filter": "scale=1080:-2:flags=lanczos",
+    },
+}
+
+
+@dataclass
+class Job:
+    job_id: str
+    original_name: str
+    input_path: Path
+    output_path: Path
+    preset: str
+    status: str = "queued"
+    progress: int = 0
+    error: str = ""
+    created_at: float = field(default_factory=time.time)
+
+
+def sanitize_basename(name: str) -> str:
+    base = Path(name).stem
+    base = re.sub(r"[^a-zA-Z0-9_-]", "_", base)[:60]
+    return base or "gif"
+
+
+def get_duration_seconds(path: Path) -> float:
+    ffprobe = getattr(imageio_ffmpeg, "get_ffprobe_exe", None)
+    if callable(ffprobe):
+        probe_exe = ffprobe()
+        result = subprocess.run(
+            [
+                probe_exe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=nk=1:nw=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            try:
+                return float(result.stdout.strip())
+            except ValueError:
+                return 0.0
+        return 0.0
+
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    result = subprocess.run(
+        [ffmpeg, "-i", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    match = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", result.stderr)
+    if not match:
+        return 0.0
+    hours, minutes, seconds = match.groups()
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def convert_gif_to_mp4(job: Job) -> None:
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    duration = get_duration_seconds(job.input_path)
+    preset = PRESETS.get(job.preset, PRESETS["square"])
+
+    use_vt = ENCODER in {"auto", "videotoolbox"} and sys.platform == "darwin"
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-i",
+        str(job.input_path),
+        "-vf",
+        preset["filter"],
+        "-movflags",
+        "faststart",
+        "-pix_fmt",
+        "yuv420p",
+        "-r",
+        "30",
+    ]
+
+    if use_vt:
+        cmd += [
+            "-c:v",
+            "h264_videotoolbox",
+            "-b:v",
+            VT_BITRATE,
+        ]
+    else:
+        cmd += [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+        ]
+
+    cmd += [
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        str(job.output_path),
+    ]
+
+    process = subprocess.Popen(
+
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    if process.stdout is None:
+        raise RuntimeError("Failed to start ffmpeg process.")
+
+    for line in process.stdout:
+        line = line.strip()
+        if line.startswith("out_time_ms=") and duration > 0:
+            try:
+                out_time_ms = int(line.split("=", 1)[1])
+            except ValueError:
+                continue
+            percent = min(99, int(out_time_ms / (duration * 1_000_000) * 100))
+            with LOCK:
+                job.progress = max(job.progress, percent)
+        if line.startswith("progress=") and "end" in line:
+            with LOCK:
+                job.progress = max(job.progress, 99)
+
+    process.wait()
+
+    if process.returncode != 0:
+        raise RuntimeError("ffmpeg failed during conversion.")
+
+
+def run_job(job_id: str) -> None:
+    with LOCK:
+        job = JOBS[job_id]
+        job.status = "converting"
+        job.progress = 0
+
+    try:
+        convert_gif_to_mp4(job)
+        with LOCK:
+            job.status = "done"
+            job.progress = 100
+    except Exception as exc:  # noqa: BLE001
+        with LOCK:
+            job.status = "error"
+            job.error = str(exc)
+
+
+def submit_job(uploaded_file, preset: str) -> Job:
+    base = sanitize_basename(uploaded_file.name)
+    unique = uuid.uuid4().hex
+    input_path = UPLOAD_DIR / f"{base}-{unique}.gif"
+    output_path = OUTPUT_DIR / f"{base}-{unique}.mp4"
+
+    with open(input_path, "wb") as handle:
+        handle.write(uploaded_file.getbuffer())
+
+    job = Job(
+        job_id=str(uuid.uuid4()),
+        original_name=uploaded_file.name,
+        input_path=input_path,
+        output_path=output_path,
+        preset=preset,
+    )
+
+    with LOCK:
+        JOBS[job.job_id] = job
+
+    EXECUTOR.submit(run_job, job.job_id)
+    return job
+
+
+def get_jobs():
+    with LOCK:
+        jobs = list(JOBS.values())
+    return sorted(jobs, key=lambda item: item.created_at, reverse=True)
+
+
+def count_status(status: str) -> int:
+    with LOCK:
+        return sum(1 for job in JOBS.values() if job.status == status)
+
+
+def infer_original_name(path: Path) -> str:
+    stem = path.stem.rsplit("-", 1)[0]
+    return f"{stem}.gif"
+
+
+def hydrate_jobs_from_disk() -> None:
+    with LOCK:
+        if JOBS:
+            return
+
+        outputs_by_stem = {path.stem: path for path in OUTPUT_DIR.glob("*.mp4")}
+
+        for input_path in sorted(UPLOAD_DIR.glob("*.gif")):
+            output_path = outputs_by_stem.get(input_path.stem, OUTPUT_DIR / f"{input_path.stem}.mp4")
+            status = "done" if output_path.exists() else "error"
+            error = "" if status == "done" else "Converted MP4 not found on disk."
+
+            JOBS[input_path.stem] = Job(
+                job_id=input_path.stem,
+                original_name=infer_original_name(input_path),
+                input_path=input_path,
+                output_path=output_path,
+                preset="original",
+                status=status,
+                progress=100 if status == "done" else 0,
+                error=error,
+                created_at=input_path.stat().st_mtime,
+            )
+
+
+def inject_styles() -> None:
+    st.markdown(
+        """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=Space+Grotesk:wght@400;500;600;700&display=swap');
+
+:root {
+  --ink: #141517;
+  --muted: #4b5563;
+  --accent: #f97316;
+  --accent-soft: #ffe1cc;
+  --card: rgba(255, 255, 255, 0.94);
+  --border: rgba(17, 24, 39, 0.14);
+  --shadow: 0 20px 40px rgba(16, 20, 40, 0.12);
+  --bg: #f6efe6;
+}
+
+html, body, [class*="css"] {
+  font-family: 'Space Grotesk', sans-serif;
+  color: var(--ink);
+}
+
+.stApp {
+  background: radial-gradient(circle at top, #fff3e3 0%, #f7efe5 52%, #efe1d3 100%);
+  color: var(--ink);
+}
+
+h1, h2, h3, h4, h5, h6 {
+  color: var(--ink);
+}
+
+a, a:visited {
+  color: #0f4c81;
+}
+
+a:hover {
+  color: #0b3b66;
+}
+
+div[data-testid="stMarkdownContainer"] p,
+div[data-testid="stMarkdownContainer"] li,
+div[data-testid="stMarkdownContainer"] strong {
+  color: var(--ink) !important;
+}
+
+label,
+label[data-testid="stWidgetLabel"] {
+  color: var(--ink) !important;
+  font-weight: 600;
+}
+
+div[data-testid="stCaptionContainer"] p,
+div[data-testid="stCaptionContainer"] span {
+  color: var(--muted) !important;
+}
+
+div[data-baseweb="select"] > div,
+div[data-testid="stFileUploaderDropzone"],
+input,
+textarea {
+  background: #fff !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 12px !important;
+}
+
+div[data-testid="stFileUploaderDropzone"] p,
+div[data-testid="stFileUploaderDropzone"] span {
+  color: var(--ink) !important;
+}
+
+div.stButton > button {
+  background: var(--ink) !important;
+  color: #fff !important;
+  border: none;
+  border-radius: 999px;
+  padding: 0.6rem 1.1rem;
+  font-weight: 600;
+}
+
+div.stButton > button:hover {
+  background: #1f2937 !important;
+}
+
+div.stButton > button:disabled {
+  background: #d1d5db !important;
+  color: #4b5563 !important;
+}
+
+div[data-testid="stAlert"] {
+  color: var(--ink) !important;
+  border-radius: 14px;
+}
+
+.hero {
+  background: var(--card);
+  border-radius: 24px;
+  padding: 28px;
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  margin-bottom: 20px;
+}
+
+.hero h1 {
+  font-family: 'DM Serif Display', serif;
+  font-size: 42px;
+  margin: 0 0 8px;
+}
+
+.hero p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1.6;
+}
+
+.kpi {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.kpi-card {
+  background: #fff;
+  border-radius: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+}
+
+.kpi-card span {
+  font-size: 26px;
+  font-weight: 700;
+}
+
+.kpi-card p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.section-card {
+  background: var(--card);
+  border-radius: 20px;
+  padding: 20px;
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  margin-bottom: 20px;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.badge.queued { background: #fff2d8; color: #8a4b00; }
+.badge.converting { background: #e7f4ff; color: #0c4c8a; }
+.badge.done { background: #e3f7e9; color: #0a5b2b; }
+.badge.error { background: #ffe2e2; color: #8a1c1c; }
+
+.job-card {
+  background: #fff;
+  border-radius: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+
+.job-meta {
+  color: var(--muted);
+  font-size: 13px;
+}
+</style>
+""",
+        unsafe_allow_html=True,
+    )
+
+
+def render_header(active_count: int, queued_count: int) -> None:
+    st.markdown(
+        f"""
+<div class="hero">
+  <p style="text-transform: uppercase; letter-spacing: 0.24em; font-size: 12px; color: #5f6670; margin: 0 0 8px;">Bulk GIF Converter</p>
+  <h1>Drop GIFs. Get social-ready MP4s.</h1>
+  <p>Designed for Instagram and LinkedIn formats. Upload in bulk, track progress, and download each video as soon as it finishes.</p>
+  <div class="kpi">
+    <div class="kpi-card">
+      <span>{active_count}</span>
+      <p>Active conversions</p>
+    </div>
+    <div class="kpi-card">
+      <span>{queued_count}</span>
+      <p>Queued</p>
+    </div>
+  </div>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+
+def render_jobs(jobs) -> None:
+    if not jobs:
+        st.info("No uploads yet. Drop your GIFs above to start converting.")
+        return
+
+    for job in jobs:
+        st.markdown("<div class='job-card'>", unsafe_allow_html=True)
+        col1, col2 = st.columns([3, 1])
+        with col1:
+            st.markdown(f"**{job.original_name}**")
+            st.markdown(
+                f"<span class='badge {job.status}'>{job.status}</span> <span class='job-meta'>Preset: {job.preset}</span>",
+                unsafe_allow_html=True,
+            )
+            if job.status == "converting":
+                st.progress(job.progress)
+            elif job.status == "queued":
+                st.progress(0)
+            elif job.status == "done" and job.output_path.exists():
+                st.video(str(job.output_path))
+            elif job.status == "error":
+                st.error(job.error or "Conversion failed.")
+        with col2:
+            if job.status == "done" and job.output_path.exists():
+                with open(job.output_path, "rb") as handle:
+                    st.download_button(
+                        "Download",
+                        data=handle.read(),
+                        file_name=f"{Path(job.original_name).stem}.mp4",
+                        mime="video/mp4",
+                        key=f"download-{job.job_id}",
+                    )
+            elif job.status == "converting":
+                st.write("Converting...")
+            elif job.status == "queued":
+                st.write("Queued")
+        st.markdown("</div>", unsafe_allow_html=True)
+
+
+def main() -> None:
+    st.set_page_config(page_title="GIF to MP4 Social Converter", layout="wide")
+    if "queued_files" not in st.session_state:
+        st.session_state.queued_files = set()
+    if "notified_jobs" not in st.session_state:
+        st.session_state.notified_jobs = set()
+    hydrate_jobs_from_disk()
+    inject_styles()
+
+    active_count = count_status("converting")
+    queued_count = count_status("queued")
+    render_header(active_count, queued_count)
+
+    st.markdown("<div class='section-card'>", unsafe_allow_html=True)
+    st.subheader("Upload GIFs")
+
+    preset_label = st.selectbox(
+        "Social preset",
+        options=list(PRESETS.keys()),
+        format_func=lambda key: PRESETS[key]["label"],
+    )
+
+    st.caption("Square works best for Instagram feeds. Landscape is tuned for LinkedIn posts.")
+
+    uploads = st.file_uploader(
+        "Drop GIFs here",
+        type=["gif"],
+        accept_multiple_files=True,
+        help="You can upload multiple GIFs at once.",
+    )
+
+    st.markdown(
+        "Queued files will start converting immediately. Each download button appears as soon as its MP4 finishes.",
+    )
+
+    if uploads:
+        newly_queued = []
+        for uploaded_file in uploads:
+            key = f"{uploaded_file.name}:{uploaded_file.size}"
+            if key in st.session_state.queued_files:
+                continue
+            job = submit_job(uploaded_file, preset_label)
+            st.session_state.queued_files.add(key)
+            newly_queued.append(job)
+
+        if newly_queued:
+            st.success(f"Queued {len(newly_queued)} file(s) for conversion.")
+
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    st.markdown("<div class='section-card'>", unsafe_allow_html=True)
+    st.subheader("Conversions")
+    st.caption("Auto refresh is on by default. You can toggle it off if needed.")
+    controls = st.columns([1, 3])
+    with controls[0]:
+        auto_refresh = st.checkbox("Auto refresh", value=True)
+
+    render_jobs(get_jobs())
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    st.caption(
+        "Files stay on this machine until you delete them from the data folder. Output is H.264 at 30fps and optimized for fast start."
+    )
+
+    for job in get_jobs():
+        if job.status == "done" and job.job_id not in st.session_state.notified_jobs:
+            st.success(
+                f"Conversion succeeded: {job.output_path} (file: {Path(job.original_name).stem}.mp4)"
+            )
+            st.session_state.notified_jobs.add(job.job_id)
+
+    if auto_refresh:
+        time.sleep(2)
+        st.rerun()
+
+
+if __name__ == "__main__":
+    main()
