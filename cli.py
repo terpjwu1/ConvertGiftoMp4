@@ -23,6 +23,9 @@ def main() -> None:
     args = parser.parse_args()
 
     raw = unquote(args.file)  # decode %20 → spaces, etc.
+    # Auto-fix missing leading slash (e.g. "Users/jwu/..." → "/Users/jwu/...")
+    if raw.startswith("Users/"):
+        raw = "/" + raw
     src = Path(raw).resolve()
     if not src.exists():
         print(f"Error: file not found: {src}", file=sys.stderr)
@@ -30,7 +33,9 @@ def main() -> None:
     if not src.suffix.lower() == ".gif":
         print(f"Warning: {src.name} is not a .gif file, attempting anyway.", file=sys.stderr)
 
-    dst = src.with_suffix(".mp4")
+    out_dir = Path.home() / "Downloads" / "mp4Output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst = out_dir / src.with_suffix(".mp4").name
     preset_label = PRESETS[args.preset]["label"]
     print(f"Converting: {src.name}")
     print(f"   Preset: {preset_label}")
