@@ -3,6 +3,7 @@
 import argparse
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 from converter import PRESETS, convert
 
@@ -21,7 +22,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    src = Path(args.file).resolve()
+    raw = unquote(args.file)  # decode %20 → spaces, etc.
+    src = Path(raw).resolve()
     if not src.exists():
         print(f"Error: file not found: {src}", file=sys.stderr)
         sys.exit(1)
